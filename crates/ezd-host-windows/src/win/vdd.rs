@@ -574,66 +574,43 @@ impl ManagedDevice {
 
     fn set_enabled(&self, instance: &str, enabled: bool) -> Result<(), String> {
         let action = if enabled { "enable" } else { "disable" };
-        // SAFETY: open validated an unclaimed root MttVDD node and the caller is elevated.
-        let result = unsafe {
-            if enabled {
-                CM_Enable_DevNode(self.node, 0)
-            } else {
-                CM_Disable_DevNode(self.node, CM_DISABLE_PERSIST | CM_DISABLE_UI_NOT_OK)
+        display::with_desktop_preserved(instance, || {
+            // SAFETY: open validated an unclaimed root MttVDD node and the caller is elevated.
+            let result = unsafe {
+                if enabled {
+                    CM_Enable_DevNode(self.node, 0)
+                } else {
+                    CM_Disable_DevNode(self.node, CM_DISABLE_PERSIST | CM_DISABLE_UI_NOT_OK)
+                }
+            };
+            if result != CR_SUCCESS {
+                return Err(format!(
+                    "cannot {action} virtual adapter {instance:?}: {}",
+                    result.0
+                ));
             }
-        };
-        if result != CR_SUCCESS {
-            return Err(format!(
-                "cannot {action} virtual adapter {instance:?}: {}",
-                result.0
-            ));
-        }
-        tracing::info!(
-            instance,
-            enabled,
-            "managed virtual display device state changed"
-        );
-        Ok(())
+            tracing::info!(
+                instance,
+                enabled,
+                "managed virtual display device state changed"
+            );
+            Ok(())
+        })
     }
 }
 
-/// Brings back an adapter left disabled by an older host or by Device Manager.
 #[cfg(any(feature = "ffmpeg", test))]
-fn managed_output(
-    instance: &str,
-    is_closed: impl Fn() -> bool,
-) -> Result<display::ManagedAdapterOutput, String> {
-    check_session(&is_closed)?;
-    if !is_elevated() {
-        return display::managed_adapter_output(instance);
-    }
+fn remove_managed_output(instance: &str) -> Result<Option<String>, String> {
     let device = ManagedDevice::open(instance)?;
-    if !device.disabled {
-        return display::managed_adapter_output(instance);
+    if device.disabled {
+        return Ok(None);
     }
-    device.set_enabled(instance, true)?;
-    let mut last_error = String::new();
-    let output = poll(Duration::from_secs(5), Duration::from_millis(150), || {
-        if is_closed() {
-            return Some(None);
-        }
-        display::managed_adapter_output(instance)
-            .inspect_err(|err| last_error.clone_from(err))
-            .ok()
-            .map(Some)
-    })
-    .flatten();
-    if let Some(output) = output {
-        return Ok(output);
+    // Save the placement while the monitor exists, then withdraw its inactive target.
+    let message = display::detach_managed_adapter(instance)?;
+    if is_elevated() {
+        device.set_enabled(instance, false)?;
     }
-    if let Err(err) = device.set_enabled(instance, false) {
-        tracing::warn!(
-            instance,
-            "could not roll back virtual display enable: {err}"
-        );
-    }
-    check_session(&is_closed)?;
-    Err(last_error)
+    Ok(message)
 }
 
 #[cfg(any(feature = "ffmpeg", test))]
@@ -645,23 +622,64 @@ fn check_session(is_closed: impl Fn() -> bool) -> Result<(), String> {
 }
 
 #[test]
-#[ignore = "requires elevation and an unused dedicated MttVDD device in the disabled state"]
+#[ignore = "requires elevation and an unused dedicated MttVDD device"]
 fn managed_display_device_round_trip() {
+    super::util::ensure_dpi_aware();
     let instance =
         std::env::var("EZD_TEST_VDD_INSTANCE").expect("set the dedicated adapter instance");
     assert!(is_elevated());
-    assert!(ManagedDevice::open(&instance).unwrap().disabled);
-
-    let output = managed_output(&instance, || false);
-    let state_while_enabled = ManagedDevice::open(&instance);
-    let cleanup = display::detach_managed_adapter(&instance)
-        .and_then(|_| ManagedDevice::open(&instance)?.set_enabled(&instance, false));
-
-    output.unwrap();
-    assert!(!state_while_enabled.unwrap().disabled);
-    cleanup.unwrap();
+    let other_modes = || {
+        let owned = display::resolve_adapter_output(&instance).ok();
+        let mut modes: Vec<_> = display::ccd_targets()
+            .unwrap()
+            .into_iter()
+            .filter(|target| target.active && target.gdi_name.as_ref() != owned.as_ref())
+            .filter_map(|target| {
+                let geometry = display::current_mode(&target.gdi_name?)?;
+                Some((target.device_path, geometry))
+            })
+            .collect();
+        modes.sort();
+        modes
+    };
+    let desktop = other_modes();
+    remove_managed_output(&instance).unwrap();
     assert!(ManagedDevice::open(&instance).unwrap().disabled);
     assert!(display::managed_adapter_output(&instance).is_err());
+    assert_eq!(other_modes(), desktop);
+
+    let mode = Mode {
+        width: 2560,
+        height: 1600,
+        refresh_mhz: 120_000,
+    };
+    let mut previous = None;
+    for _ in 0..2 {
+        ManagedDevice::open(&instance)
+            .unwrap()
+            .set_enabled(&instance, true)
+            .unwrap();
+        assert_eq!(other_modes(), desktop);
+        let output = prepare_managed(&instance, mode, true, || false);
+        let geometry = output
+            .as_ref()
+            .ok()
+            .and_then(|(_, o)| display::current_mode(&o.device_name));
+        let cleanup = remove_managed_output(&instance);
+
+        cleanup.unwrap();
+        assert_eq!(other_modes(), desktop);
+        assert!(ManagedDevice::open(&instance).unwrap().disabled);
+        assert!(display::managed_adapter_output(&instance).is_err());
+        let (_, output) = output.unwrap();
+        let geometry = geometry.unwrap();
+        println!("Restored {} to {geometry:?}", output.device_name);
+        assert_eq!((geometry.0, geometry.1, geometry.2), (2560, 1600, 120));
+        if let Some(previous) = previous {
+            assert_eq!(geometry, previous);
+        }
+        previous = Some(geometry);
+    }
 }
 
 // Keep the target registered during startup, streaming and the reconnect grace period.
@@ -707,9 +725,7 @@ fn detach_logged(target: DetachTarget) {
     let result = match target {
         DetachTarget::Gdi(name) => display::detach(&name).map(Some),
         #[cfg(feature = "ffmpeg")]
-        // The target can be absent from the desktop while its adapter stays enabled.
-        // Stopping the device here would trigger a second Windows topology change.
-        DetachTarget::Adapter(instance) => display::detach_managed_adapter(&instance),
+        DetachTarget::Adapter(instance) => remove_managed_output(&instance),
     };
     match result {
         Ok(Some(m)) => tracing::info!("{m}"),
@@ -780,7 +796,7 @@ pub(super) fn prepare_managed_session(
 ) -> Result<(AdapterEntry, OutputEntry), String> {
     let mut lifecycle = display_lifecycle();
     check_session(&is_closed)?;
-    ManagedDevice::open(instance)?;
+    let device = ManagedDevice::open(instance)?;
     let target = DetachTarget::Adapter(instance.to_ascii_uppercase());
     if lifecycle.target.as_ref() != Some(&target)
         && let Some(previous) = lifecycle.target.take()
@@ -788,9 +804,24 @@ pub(super) fn prepare_managed_session(
         detach_logged(previous);
     }
     check_session(&is_closed)?;
-    *generation = Some(lifecycle.claim(target));
-    managed_output(instance, &is_closed)?;
-    prepare_managed(instance, mode, &is_closed)
+    if device.disabled && !is_elevated() {
+        return Err(format!(
+            "enabling virtual adapter {instance:?} requires an elevated host"
+        ));
+    }
+    let current = lifecycle.claim(target);
+    let result = (|| {
+        if device.disabled {
+            device.set_enabled(instance, true)?;
+        }
+        prepare_managed(instance, mode, device.disabled, &is_closed)
+    })();
+    if result.is_ok() {
+        *generation = Some(current);
+    } else if let Some(target) = lifecycle.take_if_current(current) {
+        detach_logged(target);
+    }
+    result
 }
 
 #[cfg(feature = "ffmpeg")]
@@ -817,6 +848,7 @@ pub(super) fn prepare_legacy_session(
 pub(super) fn prepare_managed(
     instance_id: &str,
     mode: Mode,
+    restore_position: bool,
     is_closed: impl Fn() -> bool,
 ) -> Result<(AdapterEntry, OutputEntry), String> {
     let mut last_error = format!("PnP adapter {instance_id:?} did not reach {mode}");
@@ -826,37 +858,13 @@ pub(super) fn prepare_managed(
             return Some(None);
         }
         if !configured {
-            let attempt = || -> Result<(), String> {
-                let output = display::managed_adapter_output(instance_id)?;
-                let current = display::current_mode(&output.gdi_name);
-                let target_hz = mode.refresh_mhz.saturating_add(500) / 1000;
-                if output.attached
-                    && current.is_some_and(|(w, h, hz, _, _)| {
-                        (w, h) == (mode.width, mode.height) && hz.abs_diff(target_hz) <= 1
-                    })
-                {
-                    return Ok(());
+            match display::set_managed_mode(instance_id, mode, restore_position) {
+                Ok(message) => {
+                    if let Some(message) = message {
+                        tracing::info!(instance_id, "{message}");
+                    }
+                    configured = true;
                 }
-                let position = if output.attached {
-                    None
-                } else if let Some(saved) =
-                    display::managed_position(instance_id, &output.gdi_name, mode)
-                {
-                    Some(saved)
-                } else {
-                    dxgi::enumerate()?
-                        .iter()
-                        .flat_map(|a| &a.outputs)
-                        .filter(|o| o.attached)
-                        .max_by_key(|o| o.rect.right)
-                        .map(|o| (o.rect.right, o.rect.top))
-                };
-                let result = display::set_managed_mode(&output.gdi_name, mode, position)?;
-                tracing::info!(instance_id, "{result}");
-                Ok(())
-            };
-            match attempt() {
-                Ok(()) => configured = true,
                 Err(err) => {
                     last_error = err;
                     return None;
