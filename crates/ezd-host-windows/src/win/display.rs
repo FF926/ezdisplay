@@ -12,6 +12,7 @@ use std::sync::{Mutex, OnceLock};
 #[cfg(any(feature = "ffmpeg", test))]
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+    SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VALIDATE,
 };
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
@@ -129,6 +130,12 @@ pub fn ccd_targets() -> Result<Vec<CcdTarget>, String> {
 }
 
 fn query_paths(flags: QUERY_DISPLAY_CONFIG_FLAGS) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, String> {
+    query_config(flags).map(|(paths, _)| paths)
+}
+
+fn query_config(
+    flags: QUERY_DISPLAY_CONFIG_FLAGS,
+) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>), String> {
     let (mut np, mut nm) = (0u32, 0u32);
     // SAFETY: valid out-pointers.
     let r = unsafe { GetDisplayConfigBufferSizes(flags, &mut np, &mut nm) };
@@ -152,7 +159,8 @@ fn query_paths(flags: QUERY_DISPLAY_CONFIG_FLAGS) -> Result<Vec<DISPLAYCONFIG_PA
         return Err(format!("QueryDisplayConfig: error {}", r.0));
     }
     paths.truncate(np as usize);
-    Ok(paths)
+    modes.truncate(nm as usize);
+    Ok((paths, modes))
 }
 
 fn source_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
@@ -341,23 +349,167 @@ pub(super) fn managed_adapter_output(instance_id: &str) -> Result<ManagedAdapter
 
 #[cfg(any(feature = "ffmpeg", test))]
 pub(super) fn detach_managed_adapter(instance_id: &str) -> Result<Option<String>, String> {
-    let output = managed_adapter_output(instance_id)?;
-    if !output.attached {
+    validate_managed_instance(instance_id)?;
+    let (mut paths, modes) = query_config(QDC_ONLY_ACTIVE_PATHS)?;
+    let find_path = |paths: &[DISPLAYCONFIG_PATH_INFO]| {
+        paths.iter().position(|path| {
+            adapter_interface_path(path)
+                .is_some_and(|name| matches_adapter_instance(&name, instance_id))
+        })
+    };
+    let Some(index) = find_path(&paths) else {
         return Ok(None);
+    };
+    let position = independent_adapter_source(&paths, luid_u64(paths[index].targetInfo.adapterId))
+        .ok()
+        .and_then(source_name)
+        .and_then(|name| current_mode(&name))
+        .map(|(_, _, _, x, y)| (x, y));
+    if paths.iter().skip(index + 1).any(|path| {
+        luid_u64(path.targetInfo.adapterId) == luid_u64(paths[index].targetInfo.adapterId)
+    }) {
+        return Err(format!(
+            "PnP adapter {instance_id:?} has multiple active outputs"
+        ));
     }
-    if query_paths(QDC_ONLY_ACTIVE_PATHS)?.len() < 2 {
+    if !target_names(&paths[index])
+        .is_some_and(|(name, device)| looks_like_vdd(&name) || looks_like_vdd(&device))
+    {
+        return Err(format!(
+            "PnP adapter {instance_id:?} has no recognized virtual target"
+        ));
+    }
+    if position == Some((0, 0)) {
+        return Err("cannot detach the primary display without moving the desktop origin".into());
+    }
+    paths.remove(index);
+    if paths.is_empty() {
         return Err("cannot detach the only active display".into());
     }
-    detach_with_position_key(&output.gdi_name, instance_id)?;
-    match managed_adapter_output(instance_id) {
-        Ok(output) if !output.attached => Ok(Some(format!(
-            "PnP adapter {instance_id:?} detached from the desktop"
-        ))),
-        Ok(_) => Err(format!("PnP adapter {instance_id:?} is still attached")),
-        Err(err) => Err(format!(
-            "cannot verify detachment of {instance_id:?}: {err}"
-        )),
+
+    // Supply every retained path with its current modes. Applying the GDI registry
+    // settings globally can replace the entire layout, including other applications' screens.
+    for (action, flag) in [("validate", SDC_VALIDATE), ("apply", SDC_APPLY)] {
+        // SAFETY: these are the active CCD paths and their original mode array, with one path removed.
+        let result = unsafe {
+            SetDisplayConfig(
+                Some(&paths),
+                Some(&modes),
+                flag | SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+            )
+        };
+        if result != 0 {
+            return Err(format!(
+                "cannot {action} desktop without {instance_id:?}: {result}"
+            ));
+        }
     }
+    if find_path(&query_paths(QDC_ONLY_ACTIVE_PATHS)?).is_some() {
+        return Err(format!("PnP adapter {instance_id:?} is still attached"));
+    }
+    if let Some(position) = position {
+        remember_managed_position(instance_id, &paths, position);
+    }
+    Ok(Some(format!(
+        "PnP adapter {instance_id:?} detached from the desktop"
+    )))
+}
+
+#[cfg(any(feature = "ffmpeg", test))]
+type PhysicalLayout = Vec<(String, u32, u32, i32, i32)>;
+
+#[cfg(any(feature = "ffmpeg", test))]
+fn physical_layout(paths: &[DISPLAYCONFIG_PATH_INFO]) -> Option<PhysicalLayout> {
+    let mut layout = Vec::new();
+    for path in paths {
+        let (name, device) = target_names(path)?;
+        if looks_like_vdd(&name) || looks_like_vdd(&device) {
+            continue;
+        }
+        if device.is_empty() {
+            return None;
+        }
+        let (w, h, _, x, y) = current_mode(&source_name(path)?)?;
+        layout.push((device.to_ascii_uppercase(), w, h, x, y));
+    }
+    layout.sort_unstable();
+    (!layout.is_empty()).then_some(layout)
+}
+
+#[cfg(any(feature = "ffmpeg", test))]
+fn managed_position_file(instance: &str) -> Option<std::path::PathBuf> {
+    let slot = instance.rsplit('\\').next()?;
+    Some(
+        std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("ezdisplay")
+            .join(format!("display-position-{slot}.json")),
+    )
+}
+
+#[cfg(any(feature = "ffmpeg", test))]
+fn remember_managed_position(
+    instance: &str,
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    position: (i32, i32),
+) {
+    let (Some(file), Some(layout)) = (managed_position_file(instance), physical_layout(paths))
+    else {
+        return;
+    };
+    let temporary = file.with_extension(format!("{}.tmp", std::process::id()));
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(file.parent().expect("the state file is inside ezdisplay"))?;
+        std::fs::write(&temporary, serde_json::to_vec(&(layout, position))?)?;
+        std::fs::rename(&temporary, &file)
+    };
+    if let Err(err) = write() {
+        let _ = std::fs::remove_file(temporary);
+        tracing::warn!(instance, "could not save virtual display position: {err}");
+    }
+}
+
+#[cfg(any(feature = "ffmpeg", test))]
+pub(super) fn managed_position(instance: &str, gdi_name: &str, mode: Mode) -> Option<(i32, i32)> {
+    let paths = query_paths(QDC_ONLY_ACTIVE_PATHS).ok()?;
+    let others: Vec<_> = paths
+        .into_iter()
+        .filter(|path| source_name(path).is_none_or(|name| name != gdi_name))
+        .collect();
+    let (layout, position): (PhysicalLayout, (i32, i32)) =
+        serde_json::from_slice(&std::fs::read(managed_position_file(instance)?).ok()?).ok()?;
+    if physical_layout(&others)? != layout {
+        return None;
+    }
+    let bounds: Vec<_> = others
+        .iter()
+        .filter_map(|path| current_mode(&source_name(path)?))
+        .map(|(w, h, _, x, y)| display_bounds(w, h, (x, y)))
+        .collect();
+    placement_fits(display_bounds(mode.width, mode.height, position), &bounds).then_some(position)
+}
+
+#[cfg(any(feature = "ffmpeg", test))]
+fn display_bounds(w: u32, h: u32, (x, y): (i32, i32)) -> (i64, i64, i64, i64) {
+    let (x, y) = (i64::from(x), i64::from(y));
+    (x, y, x + i64::from(w), y + i64::from(h))
+}
+
+#[cfg(any(feature = "ffmpeg", test))]
+fn placement_fits(
+    (left, top, right, bottom): (i64, i64, i64, i64),
+    others: &[(i64, i64, i64, i64)],
+) -> bool {
+    let mut touches_edge = false;
+    for &(l, t, r, b) in others {
+        let shared_width = right.min(r) - left.max(l);
+        let shared_height = bottom.min(b) - top.max(t);
+        if shared_width > 0 && shared_height > 0 {
+            return false;
+        }
+        touches_edge |=
+            (shared_width > 0 && shared_height == 0) || (shared_height > 0 && shared_width == 0);
+    }
+    touches_edge
 }
 
 /// Raw `SDRWhiteLevel` (1000 = 80 cd/m2) of every active display, keyed by its GDI device name
@@ -718,6 +870,24 @@ pub fn set_mode(
     mode: Mode,
     attach_at: Option<(i32, i32)>,
 ) -> Result<String, String> {
+    change_mode(gdi_name, mode, attach_at, false)
+}
+
+#[cfg(any(feature = "ffmpeg", test))]
+pub(super) fn set_managed_mode(
+    gdi_name: &str,
+    mode: Mode,
+    attach_at: Option<(i32, i32)>,
+) -> Result<String, String> {
+    change_mode(gdi_name, mode, attach_at, true)
+}
+
+fn change_mode(
+    gdi_name: &str,
+    mode: Mode,
+    attach_at: Option<(i32, i32)>,
+    managed: bool,
+) -> Result<String, String> {
     let want_hz = (mode.refresh_mhz as f64 / 1000.0).round() as u32;
     let modes = device_modes(gdi_name);
     let best = modes
@@ -761,29 +931,32 @@ pub fn set_mode(
         dm.Anonymous1.Anonymous2.dmPosition.y = y;
     }
     let name = wide(gdi_name);
-    // SAFETY: `dm` is a fully initialised DEVMODEW; `name` is NUL-terminated.
-    let r = unsafe {
-        ChangeDisplaySettingsExW(
-            PCWSTR(name.as_ptr()),
-            Some(&dm),
-            None,
-            CDS_UPDATEREGISTRY | CDS_NORESET,
-            None,
-        )
+    let flags = if !managed {
+        CDS_UPDATEREGISTRY | CDS_NORESET
+    } else if attach_at.is_some() {
+        // Windows requires a registry update to attach an inactive source.
+        CDS_UPDATEREGISTRY
+    } else {
+        CDS_TYPE(0)
     };
+    // SAFETY: `dm` is a fully initialised DEVMODEW; `name` is NUL-terminated.
+    let r =
+        unsafe { ChangeDisplaySettingsExW(PCWSTR(name.as_ptr()), Some(&dm), None, flags, None) };
     if r != DISP_CHANGE_SUCCESSFUL {
         return Err(format!(
             "ChangeDisplaySettingsExW({gdi_name}, {w}x{h}@{hz}) failed: DISP_CHANGE {}",
             r.0
         ));
     }
-    // SAFETY: a null device and mode apply the pending registry changes.
-    let r = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
-    if r != DISP_CHANGE_SUCCESSFUL {
-        return Err(format!(
-            "applying display settings failed: DISP_CHANGE {}",
-            r.0
-        ));
+    if !managed {
+        // SAFETY: a null device and mode apply the pending registry changes.
+        let r = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
+        if r != DISP_CHANGE_SUCCESSFUL {
+            return Err(format!(
+                "applying display settings failed: DISP_CHANGE {}",
+                r.0
+            ));
+        }
     }
     Ok(format!(
         "{gdi_name} set to {w}x{h}@{hz}{}",
@@ -800,10 +973,7 @@ pub fn detach(gdi_name: &str) -> Result<String, String> {
 
 fn detach_with_position_key(gdi_name: &str, position_key: &str) -> Result<String, String> {
     if let Some((_, _, _, x, y)) = current_mode(gdi_name) {
-        detached_positions()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(position_key.to_ascii_uppercase(), (x, y));
+        remember_position(position_key, (x, y));
     }
     let dm = DEVMODEW {
         dmSize: size_of::<DEVMODEW>() as u16,
@@ -841,6 +1011,13 @@ fn detach_with_position_key(gdi_name: &str, position_key: &str) -> Result<String
 fn detached_positions() -> &'static Mutex<HashMap<String, (i32, i32)>> {
     static POSITIONS: OnceLock<Mutex<HashMap<String, (i32, i32)>>> = OnceLock::new();
     POSITIONS.get_or_init(Default::default)
+}
+
+fn remember_position(position_key: &str, position: (i32, i32)) {
+    detached_positions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(position_key.to_ascii_uppercase(), position);
 }
 
 /// Where the selected display was before this process detached it.
@@ -974,14 +1151,27 @@ mod stable_output_tests {
     }
 
     #[test]
-    #[ignore = "requires a dedicated, active VDD adapter on the Windows desktop"]
+    #[ignore = "requires a dedicated, enabled VDD adapter on the Windows desktop"]
     fn dedicated_display_detaches_and_reattaches() {
         use super::super::vdd::prepare_managed;
         super::super::util::ensure_dpi_aware();
         let instance =
             std::env::var("EZD_TEST_VDD_INSTANCE").expect("set the dedicated adapter instance");
         let before = managed_adapter_output(&instance).unwrap();
-        assert!(before.attached);
+        let started_attached = before.attached;
+        if !started_attached {
+            prepare_managed(
+                &instance,
+                Mode {
+                    width: 2560,
+                    height: 1600,
+                    refresh_mhz: 120_000,
+                },
+                || false,
+            )
+            .unwrap();
+        }
+        let before = managed_adapter_output(&instance).unwrap();
         let (width, height, hz, x, y) = current_mode(&before.gdi_name).unwrap();
         let mode = Mode {
             width,
@@ -1003,6 +1193,10 @@ mod stable_output_tests {
         let detached = detach_managed_adapter(&instance);
         let idle = managed_adapter_output(&instance);
         let while_detached = others();
+        assert_eq!(
+            managed_position(&instance, &before.gdi_name, mode),
+            Some((x, y))
+        );
         println!("Detached {}: {detached:?}", before.gdi_name);
         if let Ok(output) = &idle {
             println!(
@@ -1010,19 +1204,26 @@ mod stable_output_tests {
                 output.gdi_name, output.attached
             );
         }
-        let attached =
-            managed_adapter_output(&instance).and_then(|out| prepare_managed(&instance, out, mode));
-        if attached.is_err() {
-            let _ = set_mode(&before.gdi_name, mode, Some((x, y)));
+        let attached = prepare_managed(&instance, mode, || false);
+        if attached.is_err() && started_attached {
+            let _ = set_managed_mode(&before.gdi_name, mode, Some((x, y)));
+        }
+        if !started_attached {
+            let reattached = current_mode(&before.gdi_name);
+            let final_detach = detach_managed_adapter(&instance);
+            assert_eq!(reattached, Some((width, height, hz, x, y)));
+            assert!(final_detach.unwrap().is_some());
         }
         assert!(detached.unwrap().is_some());
         assert!(!idle.unwrap().attached);
         let (_, output) = attached.unwrap();
         assert!(output.attached);
-        assert_eq!(
-            current_mode(&output.device_name),
-            Some((width, height, hz, x, y))
-        );
+        if started_attached {
+            assert_eq!(
+                current_mode(&output.device_name),
+                Some((width, height, hz, x, y))
+            );
+        }
         assert_eq!(other_modes, while_detached);
         assert_eq!(other_modes, others());
     }

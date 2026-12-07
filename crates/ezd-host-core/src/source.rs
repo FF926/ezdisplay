@@ -93,6 +93,11 @@ impl CursorSink {
         }
     }
 
+    /// Whether the session transport is closing or already closed.
+    pub fn is_closed(&self) -> bool {
+        self.tx.as_ref().is_some_and(MuxSender::is_closed)
+    }
+
     /// True if a shape with this id was already sent, so the caller can skip
     /// building the bitmap.
     pub fn has_shape(&self, shape_id: u32) -> bool {
