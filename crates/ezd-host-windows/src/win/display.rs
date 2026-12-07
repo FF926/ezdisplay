@@ -291,7 +291,7 @@ fn managed_adapter_path(
 }
 
 #[cfg(any(feature = "ffmpeg", test))]
-pub(super) fn managed_adapter_output(instance_id: &str) -> Result<ManagedAdapterOutput, String> {
+pub(super) fn validate_managed_instance(instance_id: &str) -> Result<(), String> {
     let instance = instance_id.to_ascii_uppercase();
     if !instance
         .strip_prefix(r"ROOT\DISPLAY\")
@@ -307,6 +307,12 @@ pub(super) fn managed_adapter_output(instance_id: &str) -> Result<ManagedAdapter
             "PnP adapter {instance_id:?} is managed by {owner:?}"
         ));
     }
+    Ok(())
+}
+
+#[cfg(any(feature = "ffmpeg", test))]
+pub(super) fn managed_adapter_output(instance_id: &str) -> Result<ManagedAdapterOutput, String> {
+    validate_managed_instance(instance_id)?;
     let paths = query_paths(QDC_ALL_PATHS)?;
     let adapter = paths
         .iter()

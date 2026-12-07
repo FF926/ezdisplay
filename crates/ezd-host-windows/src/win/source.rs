@@ -391,7 +391,7 @@ mod imp {
                 .and_then(|name| name.strip_prefix("pnp-auto:"));
             let (adapter, output) = if let Some(instance) = managed_instance {
                 vdd::cancel_detach();
-                let output = display::managed_adapter_output(instance)?;
+                let output = vdd::managed_output(instance)?;
                 self.detach_target = Some(vdd::DetachTarget::Adapter(instance.to_owned()));
                 let (adapter, output) = vdd::prepare_managed(instance, output, mode)?;
                 tracing::info!(instance, output = %output.device_name, "managed display adapter attached");

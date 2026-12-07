@@ -105,7 +105,9 @@ the MUX mode) and, if possible, in a third pass that forces the GPU.
    Use `pnp-auto:ROOT\DISPLAY\0002` in the same setting to let each session attach and detach
    its dedicated Windows virtual display. The adapter must have a single virtual target and its
    own desktop source. Choose an adapter reserved for ezdisplay. The disconnect grace setting
-   also applies to this mode.
+   also applies to this mode. An elevated host also enables the reserved MttVDD device when the
+   session starts and disables it after detachment, so the disconnected screen disappears from
+   Windows Display Settings. A host running as a standard user can detach an enabled display.
 
 ## Installer checks
 
