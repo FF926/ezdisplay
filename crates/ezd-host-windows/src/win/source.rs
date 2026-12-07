@@ -213,9 +213,31 @@ mod imp {
         range: DynamicRange,
         color: StreamColor,
         hdr_seen: Mutex<Option<(Instant, Option<SourceHdr>)>>,
-        /// GDI name of the VDD monitor `start` put on the desktop; `stop` takes it off again so
-        /// windows do not stay on a display nobody sees.
-        vdd_gdi: Option<String>,
+        /// Claim on the virtual display, used to ignore cleanup from superseded sessions.
+        display_generation: Option<u64>,
+    }
+
+    fn configured_output<'a>(
+        adapters: &'a [AdapterEntry],
+        selector: &str,
+    ) -> Result<(&'a AdapterEntry, &'a dxgi::OutputEntry), String> {
+        let resolved;
+        let name = if let Some(instance_id) = selector
+            .strip_prefix("pnp:")
+            .or_else(|| selector.strip_prefix("pnp-auto:"))
+        {
+            resolved = display::resolve_adapter_output(instance_id)?;
+            resolved.as_str()
+        } else {
+            selector
+        };
+        dxgi::find_output(adapters, name).ok_or_else(|| {
+            let all: Vec<_> = adapters
+                .iter()
+                .flat_map(|a| a.outputs.iter().map(|o| o.device_name.as_str()))
+                .collect();
+            format!("no output named {name:?}; available: {}", all.join(", "))
+        })
     }
 
     /// The output the session will capture, as it is now: the named one, or the VDD output if it
@@ -223,7 +245,9 @@ mod imp {
     fn current_output(opts: &PlatformOptions) -> Option<dxgi::OutputEntry> {
         let adapters = dxgi::enumerate().ok()?;
         let found = match opts.output_name.as_deref() {
-            Some(name) => dxgi::find_output(&adapters, name).map(|(_, o)| o.clone()),
+            Some(name) => configured_output(&adapters, name)
+                .ok()
+                .map(|(_, o)| o.clone()),
             None => {
                 let monitors = display::find_vdd_monitors();
                 vdd::find_vdd_output(&adapters, &monitors)
@@ -280,7 +304,7 @@ mod imp {
                 range: DynamicRange::Sdr,
                 color: StreamColor::sdr_bt709(),
                 hdr_seen: Mutex::new(None),
-                vdd_gdi: None,
+                display_generation: None,
             })
         }
 
@@ -354,19 +378,38 @@ mod imp {
                 ));
             }
             let (w, h) = (cfg.width, cfg.height);
+            let mode = Mode {
+                width: w,
+                height: h,
+                refresh_mhz: cfg.refresh_mhz,
+            };
             let chosen: AdapterInfo = self.decision.adapter.clone();
-            let (adapter, output) = if let Some(name) = self.opts.output_name.as_deref() {
+            let managed_instance = self
+                .opts
+                .output_name
+                .as_deref()
+                .and_then(|name| name.strip_prefix("pnp-auto:"));
+            let (adapter, output) = if let Some(instance) = managed_instance {
+                let (adapter, output) = vdd::prepare_managed_session(
+                    instance,
+                    mode,
+                    || cursor.is_closed(),
+                    &mut self.display_generation,
+                )?;
+                tracing::info!(instance, output = %output.device_name, "managed display adapter attached");
+                (adapter, output)
+            } else if let Some(name) = self.opts.output_name.as_deref() {
                 // Capture an existing output; no virtual display is created or modified.
                 let fresh = dxgi::enumerate()?;
-                let (a, o) = dxgi::find_output(&fresh, name).ok_or_else(|| {
-                    let all: Vec<_> = fresh
-                        .iter()
-                        .flat_map(|a| a.outputs.iter().map(|o| o.device_name.clone()))
-                        .collect();
-                    format!("no output named {name:?}; available: {}", all.join(", "))
-                })?;
+                let (a, o) = configured_output(&fresh, name)?;
                 if !o.attached {
-                    return Err(format!("output {name} is not attached to the desktop"));
+                    return Err(format!(
+                        "output {} is not attached to the desktop",
+                        o.device_name
+                    ));
+                }
+                if name.starts_with("pnp:") {
+                    tracing::info!(selector = name, output = %o.device_name, "resolved display adapter");
                 }
                 if a.info.luid != chosen.luid {
                     tracing::warn!(
@@ -381,14 +424,12 @@ mod imp {
                 }
                 (a.clone(), o.clone())
             } else {
-                let mode = Mode {
-                    width: w,
-                    height: h,
-                    refresh_mhz: cfg.refresh_mhz,
-                };
-                vdd::cancel_detach();
-                let p = vdd::prepare(&chosen, mode)?;
-                self.vdd_gdi = Some(p.output.device_name.clone());
+                let p = vdd::prepare_legacy_session(
+                    &chosen,
+                    mode,
+                    || cursor.is_closed(),
+                    &mut self.display_generation,
+                )?;
                 for n in &p.notes {
                     tracing::info!("vdd: {n}");
                 }
@@ -670,8 +711,8 @@ mod imp {
             // The client went away (it stopped, its screen turned off or it lost the link): take
             // the virtual monitor off the desktop, which moves its windows to the other monitors,
             // unless the next session starts within the grace period.
-            if let Some(gdi) = self.vdd_gdi.take() {
-                vdd::detach_later(gdi, self.opts.detach_grace);
+            if let Some(generation) = self.display_generation.take() {
+                vdd::detach_later(generation, self.opts.detach_grace);
             }
         }
     }

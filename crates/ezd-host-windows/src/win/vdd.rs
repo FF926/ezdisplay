@@ -7,11 +7,19 @@ use super::dxgi::{self, AdapterEntry, OutputEntry};
 use super::util::{err_str, poll, reg_dword, reg_string, wide};
 use crate::pipe_proto::{self, Command, PIPE_NAME};
 use crate::policy::{self, AdapterInfo};
+#[cfg(any(feature = "ffmpeg", test))]
+use crate::vdd_install::{HARDWARE_ID, has_hardware_id, parse_multi_sz};
 use crate::vdd_xml::{self, Mode, Summary};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+#[cfg(any(feature = "ffmpeg", test))]
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_DISABLE_PERSIST, CM_DISABLE_UI_NOT_OK, CM_DRP_HARDWAREID, CM_Disable_DevNode,
+    CM_Enable_DevNode, CM_Get_DevNode_Registry_PropertyW, CM_Get_DevNode_Status,
+    CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CM_PROB, CM_PROB_DISABLED, CR_SUCCESS,
+};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PIPE_BUSY,
     ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
@@ -509,70 +517,370 @@ fn wait_for_vdd(
     })
 }
 
-/// The VDD monitor waiting to be detached, with a number that every [`detach_later`] and
-/// [`cancel_detach`] bumps: a pending detach runs only while it is still the latest. The lock is
-/// held while detaching, so `prepare` never overlaps one.
-static PENDING_DETACH: Mutex<(u64, Option<String>)> = Mutex::new((0, None));
-
-fn pending() -> std::sync::MutexGuard<'static, (u64, Option<String>)> {
-    PENDING_DETACH.lock().unwrap_or_else(|e| e.into_inner())
+#[cfg(any(feature = "ffmpeg", test))]
+struct ManagedDevice {
+    node: u32,
+    disabled: bool,
 }
 
-fn detach_logged(gdi_name: &str) {
-    match display::detach(gdi_name) {
-        Ok(m) => tracing::info!("{m}"),
+#[cfg(any(feature = "ffmpeg", test))]
+impl ManagedDevice {
+    fn open(instance: &str) -> Result<Self, String> {
+        display::validate_managed_instance(instance)?;
+        let id = wide(instance);
+        let mut node = 0;
+        // SAFETY: valid output pointer and a NUL-terminated instance identifier.
+        let result =
+            unsafe { CM_Locate_DevNodeW(&mut node, PCWSTR(id.as_ptr()), CM_LOCATE_DEVNODE_NORMAL) };
+        if result != CR_SUCCESS {
+            return Err(format!(
+                "cannot locate virtual adapter {instance:?}: {}",
+                result.0
+            ));
+        }
+
+        let mut ids = [0u16; 512];
+        let mut bytes = size_of_val(&ids) as u32;
+        // SAFETY: the buffer capacity is provided in bytes, and the device node was located above.
+        let result = unsafe {
+            CM_Get_DevNode_Registry_PropertyW(
+                node,
+                CM_DRP_HARDWAREID,
+                None,
+                Some(ids.as_mut_ptr().cast()),
+                &mut bytes,
+                0,
+            )
+        };
+        if result != CR_SUCCESS || !has_hardware_id(&parse_multi_sz(&ids), HARDWARE_ID) {
+            return Err(format!("PnP adapter {instance:?} is not an MttVDD device"));
+        }
+
+        let mut status = Default::default();
+        let mut problem = CM_PROB::default();
+        // SAFETY: valid device node and output pointers.
+        let result = unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, node, 0) };
+        if result != CR_SUCCESS {
+            return Err(format!(
+                "cannot read virtual adapter {instance:?}: {}",
+                result.0
+            ));
+        }
+        Ok(Self {
+            node,
+            disabled: problem == CM_PROB_DISABLED,
+        })
+    }
+
+    fn set_enabled(&self, instance: &str, enabled: bool) -> Result<(), String> {
+        let action = if enabled { "enable" } else { "disable" };
+        display::with_desktop_preserved(instance, || {
+            // SAFETY: open validated an unclaimed root MttVDD node and the caller is elevated.
+            let result = unsafe {
+                if enabled {
+                    CM_Enable_DevNode(self.node, 0)
+                } else {
+                    CM_Disable_DevNode(self.node, CM_DISABLE_PERSIST | CM_DISABLE_UI_NOT_OK)
+                }
+            };
+            if result != CR_SUCCESS {
+                return Err(format!(
+                    "cannot {action} virtual adapter {instance:?}: {}",
+                    result.0
+                ));
+            }
+            tracing::info!(
+                instance,
+                enabled,
+                "managed virtual display device state changed"
+            );
+            Ok(())
+        })
+    }
+}
+
+#[cfg(any(feature = "ffmpeg", test))]
+fn remove_managed_output(instance: &str) -> Result<Option<String>, String> {
+    let device = ManagedDevice::open(instance)?;
+    if device.disabled {
+        return Ok(None);
+    }
+    // Save the placement while the monitor exists, then withdraw its inactive target.
+    let message = display::detach_managed_adapter(instance)?;
+    if is_elevated() {
+        device.set_enabled(instance, false)?;
+    }
+    Ok(message)
+}
+
+#[cfg(any(feature = "ffmpeg", test))]
+fn check_session(is_closed: impl Fn() -> bool) -> Result<(), String> {
+    if is_closed() {
+        return Err("session closed while preparing the virtual display".into());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires elevation and an unused dedicated MttVDD device"]
+fn managed_display_device_round_trip() {
+    super::util::ensure_dpi_aware();
+    let instance =
+        std::env::var("EZD_TEST_VDD_INSTANCE").expect("set the dedicated adapter instance");
+    assert!(is_elevated());
+    let other_modes = || {
+        let owned = display::resolve_adapter_output(&instance).ok();
+        let mut modes: Vec<_> = display::ccd_targets()
+            .unwrap()
+            .into_iter()
+            .filter(|target| target.active && target.gdi_name.as_ref() != owned.as_ref())
+            .filter_map(|target| {
+                let geometry = display::current_mode(&target.gdi_name?)?;
+                Some((target.device_path, geometry))
+            })
+            .collect();
+        modes.sort();
+        modes
+    };
+    let desktop = other_modes();
+    remove_managed_output(&instance).unwrap();
+    assert!(ManagedDevice::open(&instance).unwrap().disabled);
+    assert!(display::managed_adapter_output(&instance).is_err());
+    assert_eq!(other_modes(), desktop);
+
+    let mode = Mode {
+        width: 2560,
+        height: 1600,
+        refresh_mhz: 120_000,
+    };
+    let mut previous = None;
+    for _ in 0..2 {
+        ManagedDevice::open(&instance)
+            .unwrap()
+            .set_enabled(&instance, true)
+            .unwrap();
+        assert_eq!(other_modes(), desktop);
+        let output = prepare_managed(&instance, mode, true, || false);
+        let geometry = output
+            .as_ref()
+            .ok()
+            .and_then(|(_, o)| display::current_mode(&o.device_name));
+        let cleanup = remove_managed_output(&instance);
+
+        cleanup.unwrap();
+        assert_eq!(other_modes(), desktop);
+        assert!(ManagedDevice::open(&instance).unwrap().disabled);
+        assert!(display::managed_adapter_output(&instance).is_err());
+        let (_, output) = output.unwrap();
+        let geometry = geometry.unwrap();
+        println!("Restored {} to {geometry:?}", output.device_name);
+        assert_eq!((geometry.0, geometry.1, geometry.2), (2560, 1600, 120));
+        if let Some(previous) = previous {
+            assert_eq!(geometry, previous);
+        }
+        previous = Some(geometry);
+    }
+}
+
+// Keep the target registered during startup, streaming and the reconnect grace period.
+// Serialize setup and teardown so a previous worker cannot remove a new session's display.
+static DISPLAY_LIFECYCLE: Mutex<DisplayLifecycle> = Mutex::new(DisplayLifecycle {
+    generation: 0,
+    target: None,
+});
+
+#[derive(PartialEq, Eq)]
+enum DetachTarget {
+    Gdi(String),
+    #[cfg(feature = "ffmpeg")]
+    Adapter(String),
+}
+
+struct DisplayLifecycle {
+    generation: u64,
+    target: Option<DetachTarget>,
+}
+
+impl DisplayLifecycle {
+    fn claim(&mut self, target: DetachTarget) -> u64 {
+        self.generation += 1;
+        self.target = Some(target);
+        self.generation
+    }
+
+    fn take_if_current(&mut self, generation: u64) -> Option<DetachTarget> {
+        if self.generation == generation {
+            self.target.take()
+        } else {
+            None
+        }
+    }
+}
+
+fn display_lifecycle() -> std::sync::MutexGuard<'static, DisplayLifecycle> {
+    DISPLAY_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn detach_logged(target: DetachTarget) {
+    let result = match target {
+        DetachTarget::Gdi(name) => display::detach(&name).map(Some),
+        #[cfg(feature = "ffmpeg")]
+        DetachTarget::Adapter(instance) => remove_managed_output(&instance),
+    };
+    match result {
+        Ok(Some(m)) => tracing::info!("{m}"),
+        Ok(None) => {}
         Err(e) => tracing::warn!("could not detach the virtual monitor: {e}"),
     }
 }
 
-/// Takes the VDD monitor `gdi_name` off the desktop after `grace`, unless [`cancel_detach`] (the
-/// next session) comes first.
-pub fn detach_later(gdi_name: String, grace: Duration) {
+/// Takes the session's monitor off the desktop after `grace`, unless another session claims it.
+pub(super) fn detach_later(generation: u64, grace: Duration) {
+    let detach = move || {
+        let mut lifecycle = display_lifecycle();
+        if let Some(target) = lifecycle.take_if_current(generation) {
+            detach_logged(target);
+        }
+    };
     if grace.is_zero() {
-        cancel_detach();
-        detach_logged(&gdi_name);
+        detach();
         return;
     }
-    let id = {
-        let mut p = pending();
-        p.0 += 1;
-        p.1 = Some(gdi_name);
-        p.0
-    };
-    let run = move || {
-        std::thread::sleep(grace);
-        let mut p = pending();
-        if p.0 != id {
-            tracing::debug!("a new session started; keeping the virtual monitor");
+    {
+        let lifecycle = display_lifecycle();
+        if lifecycle.generation != generation || lifecycle.target.is_none() {
             return;
         }
-        if let Some(gdi) = p.1.take() {
-            detach_logged(&gdi);
-        }
+    }
+    let run = move || {
+        std::thread::sleep(grace);
+        detach();
     };
     if let Err(e) = std::thread::Builder::new()
         .name("ezd-vdd-detach".into())
         .spawn(run)
     {
         tracing::warn!("could not schedule the virtual monitor's removal: {e}");
-        detach_now();
+        detach();
     }
 }
 
-/// Keeps the VDD monitor: drops a pending [`detach_later`].
-pub fn cancel_detach() {
-    let mut p = pending();
-    p.0 += 1;
-    p.1 = None;
-}
-
-/// Runs a pending [`detach_later`] at once (the host is stopping and would not wait for it).
+/// Removes the current managed display when the host stops serving.
 pub fn detach_now() {
-    let mut p = pending();
-    p.0 += 1;
-    if let Some(gdi) = p.1.take() {
-        detach_logged(&gdi);
+    let mut lifecycle = display_lifecycle();
+    if let Some(target) = lifecycle.target.take() {
+        detach_logged(target);
     }
+}
+
+#[test]
+fn late_cleanup_cannot_remove_a_reconnected_display() {
+    let mut lifecycle = DisplayLifecycle {
+        generation: 0,
+        target: None,
+    };
+    let old = lifecycle.claim(DetachTarget::Gdi("display".into()));
+    let current = lifecycle.claim(DetachTarget::Gdi("display".into()));
+
+    assert!(lifecycle.take_if_current(old).is_none());
+    assert!(lifecycle.take_if_current(current).is_some());
+    assert!(lifecycle.take_if_current(current).is_none());
+}
+
+#[cfg(feature = "ffmpeg")]
+pub(super) fn prepare_managed_session(
+    instance: &str,
+    mode: Mode,
+    is_closed: impl Fn() -> bool,
+    generation: &mut Option<u64>,
+) -> Result<(AdapterEntry, OutputEntry), String> {
+    let mut lifecycle = display_lifecycle();
+    check_session(&is_closed)?;
+    let device = ManagedDevice::open(instance)?;
+    let target = DetachTarget::Adapter(instance.to_ascii_uppercase());
+    if lifecycle.target.as_ref() != Some(&target)
+        && let Some(previous) = lifecycle.target.take()
+    {
+        detach_logged(previous);
+    }
+    check_session(&is_closed)?;
+    if device.disabled && !is_elevated() {
+        return Err(format!(
+            "enabling virtual adapter {instance:?} requires an elevated host"
+        ));
+    }
+    let current = lifecycle.claim(target);
+    let result = (|| {
+        if device.disabled {
+            device.set_enabled(instance, true)?;
+        }
+        prepare_managed(instance, mode, device.disabled, &is_closed)
+    })();
+    if result.is_ok() {
+        *generation = Some(current);
+    } else if let Some(target) = lifecycle.take_if_current(current) {
+        detach_logged(target);
+    }
+    result
+}
+
+#[cfg(feature = "ffmpeg")]
+pub(super) fn prepare_legacy_session(
+    chosen: &AdapterInfo,
+    mode: Mode,
+    is_closed: impl Fn() -> bool,
+    generation: &mut Option<u64>,
+) -> Result<Prepared, String> {
+    let mut lifecycle = display_lifecycle();
+    check_session(&is_closed)?;
+    if matches!(lifecycle.target, Some(DetachTarget::Adapter(_)))
+        && let Some(previous) = lifecycle.target.take()
+    {
+        detach_logged(previous);
+    }
+    check_session(&is_closed)?;
+    let prepared = prepare(chosen, mode)?;
+    *generation = Some(lifecycle.claim(DetachTarget::Gdi(prepared.output.device_name.clone())));
+    Ok(prepared)
+}
+
+#[cfg(any(feature = "ffmpeg", test))]
+pub(super) fn prepare_managed(
+    instance_id: &str,
+    mode: Mode,
+    restore_position: bool,
+    is_closed: impl Fn() -> bool,
+) -> Result<(AdapterEntry, OutputEntry), String> {
+    let mut last_error = format!("PnP adapter {instance_id:?} did not reach {mode}");
+    let mut configured = false;
+    let output = poll(Duration::from_secs(5), Duration::from_millis(150), || {
+        if is_closed() {
+            return Some(None);
+        }
+        if !configured {
+            match display::set_managed_mode(instance_id, mode, restore_position) {
+                Ok(message) => {
+                    if let Some(message) = message {
+                        tracing::info!(instance_id, "{message}");
+                    }
+                    configured = true;
+                }
+                Err(err) => {
+                    last_error = err;
+                    return None;
+                }
+            }
+        }
+        let name = display::resolve_adapter_output(instance_id).ok()?;
+        let adapters = dxgi::enumerate().ok()?;
+        let (adapter, output) = dxgi::find_output(&adapters, &name)?;
+        (output.attached
+            && (output.width(), output.height()) == (mode.width as i32, mode.height as i32))
+            .then(|| Some((adapter.clone(), output.clone())))
+    })
+    .flatten();
+    check_session(&is_closed)?;
+    output.ok_or(last_error)
 }
 
 /// Makes the VDD output exist on the adapter `chosen`, with `mode` active.

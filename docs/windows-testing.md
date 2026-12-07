@@ -91,6 +91,24 @@ the MUX mode) and, if possible, in a third pass that forces the GPU.
    existing monitor: `--output \\.\DISPLAY3`. With `$env:RUST_LOG="debug"` the log is more
    detailed. The tray app writes its logs to `%LOCALAPPDATA%\ezdisplay\logs`.
 
+   For a dedicated Windows virtual display, use its adapter's Device Manager **Device instance
+   path** with the PnP selector. The tray config accepts an entry such as:
+
+   ```toml
+   output_name = 'pnp:ROOT\DISPLAY\0002'
+   ```
+
+   The equivalent CLI option is `--output 'pnp:ROOT\DISPLAY\0002'`. Replace the example instance
+   with the actual adapter's instance. The adapter must have one active, extended output.
+   ezdisplay resolves that output on each connection, even if its GDI name changes.
+
+   Use `pnp-auto:ROOT\DISPLAY\0002` in the same setting to let each session attach and detach
+   its dedicated Windows virtual display. The adapter must have a single virtual target and its
+   own desktop source. Choose an adapter reserved for ezdisplay. The disconnect grace setting
+   also applies to this mode. An elevated host also enables the reserved MttVDD device when the
+   session starts and disables it after detachment, so the disconnected screen disappears from
+   Windows Display Settings. A host running as a standard user can detach an enabled display.
+
 ## Installer checks
 
 - **Reinstall** over the existing install: it must not download FFmpeg again.
