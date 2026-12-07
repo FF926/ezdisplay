@@ -218,12 +218,34 @@ mod imp {
         vdd_gdi: Option<String>,
     }
 
+    fn configured_output<'a>(
+        adapters: &'a [AdapterEntry],
+        selector: &str,
+    ) -> Result<(&'a AdapterEntry, &'a dxgi::OutputEntry), String> {
+        let resolved;
+        let name = if let Some(instance_id) = selector.strip_prefix("pnp:") {
+            resolved = display::resolve_adapter_output(instance_id)?;
+            resolved.as_str()
+        } else {
+            selector
+        };
+        dxgi::find_output(adapters, name).ok_or_else(|| {
+            let all: Vec<_> = adapters
+                .iter()
+                .flat_map(|a| a.outputs.iter().map(|o| o.device_name.as_str()))
+                .collect();
+            format!("no output named {name:?}; available: {}", all.join(", "))
+        })
+    }
+
     /// The output the session will capture, as it is now: the named one, or the VDD output if it
     /// exists and is attached. `None` when there is none to look at (the VDD is created at start).
     fn current_output(opts: &PlatformOptions) -> Option<dxgi::OutputEntry> {
         let adapters = dxgi::enumerate().ok()?;
         let found = match opts.output_name.as_deref() {
-            Some(name) => dxgi::find_output(&adapters, name).map(|(_, o)| o.clone()),
+            Some(name) => configured_output(&adapters, name)
+                .ok()
+                .map(|(_, o)| o.clone()),
             None => {
                 let monitors = display::find_vdd_monitors();
                 vdd::find_vdd_output(&adapters, &monitors)
@@ -358,15 +380,15 @@ mod imp {
             let (adapter, output) = if let Some(name) = self.opts.output_name.as_deref() {
                 // Capture an existing output; no virtual display is created or modified.
                 let fresh = dxgi::enumerate()?;
-                let (a, o) = dxgi::find_output(&fresh, name).ok_or_else(|| {
-                    let all: Vec<_> = fresh
-                        .iter()
-                        .flat_map(|a| a.outputs.iter().map(|o| o.device_name.clone()))
-                        .collect();
-                    format!("no output named {name:?}; available: {}", all.join(", "))
-                })?;
+                let (a, o) = configured_output(&fresh, name)?;
                 if !o.attached {
-                    return Err(format!("output {name} is not attached to the desktop"));
+                    return Err(format!(
+                        "output {} is not attached to the desktop",
+                        o.device_name
+                    ));
+                }
+                if name.starts_with("pnp:") {
+                    tracing::info!(selector = name, output = %o.device_name, "resolved display adapter");
                 }
                 if a.info.luid != chosen.luid {
                     tracing::warn!(

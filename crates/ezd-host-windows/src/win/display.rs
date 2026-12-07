@@ -7,14 +7,18 @@ use crate::vdd_xml::{Mode, format_refresh};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
+#[cfg(feature = "ffmpeg")]
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
     DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
-    GetDisplayConfigBufferSizes, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
-    SDC_ALLOW_PATH_ORDER_CHANGES, SDC_APPLY, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_SUPPLIED,
-    SetDisplayConfig,
+    GetDisplayConfigBufferSizes, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, QUERY_DISPLAY_CONFIG_FLAGS,
+    QueryDisplayConfig, SDC_ALLOW_PATH_ORDER_CHANGES, SDC_APPLY, SDC_TOPOLOGY_EXTEND,
+    SDC_TOPOLOGY_SUPPLIED, SetDisplayConfig,
 };
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Graphics::Gdi::{
@@ -105,9 +109,27 @@ pub struct CcdTarget {
 
 /// All paths of the display configuration (`QDC_ALL_PATHS`).
 pub fn ccd_targets() -> Result<Vec<CcdTarget>, String> {
+    let paths = query_paths(QDC_ALL_PATHS)?;
+    let mut out = Vec::new();
+    for p in &paths {
+        let Some((friendly_name, device_path)) = target_names(p) else {
+            continue;
+        };
+        out.push(CcdTarget {
+            friendly_name,
+            device_path,
+            gdi_name: source_name(p),
+            active: p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0,
+            target_available: p.targetInfo.targetAvailable.as_bool(),
+        });
+    }
+    Ok(out)
+}
+
+fn query_paths(flags: QUERY_DISPLAY_CONFIG_FLAGS) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, String> {
     let (mut np, mut nm) = (0u32, 0u32);
     // SAFETY: valid out-pointers.
-    let r = unsafe { GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut np, &mut nm) };
+    let r = unsafe { GetDisplayConfigBufferSizes(flags, &mut np, &mut nm) };
     if r != ERROR_SUCCESS {
         return Err(format!("GetDisplayConfigBufferSizes: error {}", r.0));
     }
@@ -116,7 +138,7 @@ pub fn ccd_targets() -> Result<Vec<CcdTarget>, String> {
     // SAFETY: arrays sized as reported above.
     let r = unsafe {
         QueryDisplayConfig(
-            QDC_ALL_PATHS,
+            flags,
             &mut np,
             paths.as_mut_ptr(),
             &mut nm,
@@ -127,52 +149,93 @@ pub fn ccd_targets() -> Result<Vec<CcdTarget>, String> {
     if r != ERROR_SUCCESS {
         return Err(format!("QueryDisplayConfig: error {}", r.0));
     }
-    let mut out = Vec::new();
-    for p in &paths[..np as usize] {
-        let mut t = DISPLAYCONFIG_TARGET_DEVICE_NAME {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-                size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
-                adapterId: p.targetInfo.adapterId,
-                id: p.targetInfo.id,
-            },
+    paths.truncate(np as usize);
+    Ok(paths)
+}
+
+fn source_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
+    let mut request = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+            size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+            adapterId: path.sourceInfo.adapterId,
+            id: path.sourceInfo.id,
+        },
+        ..Default::default()
+    };
+    // SAFETY: the header is the first field of the (larger) request structure.
+    let rc = unsafe { DisplayConfigGetDeviceInfo((&raw mut request).cast()) };
+    (rc == 0).then(|| from_wide(&request.viewGdiDeviceName))
+}
+
+#[cfg(feature = "ffmpeg")]
+fn adapter_interface_path(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
+    let mut request = DISPLAYCONFIG_ADAPTER_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+            size: size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as u32,
+            adapterId: path.targetInfo.adapterId,
             ..Default::default()
-        };
-        // SAFETY: the header is the first field of the (larger) request structure.
-        let rc = unsafe {
-            DisplayConfigGetDeviceInfo(
-                (&mut t as *mut DISPLAYCONFIG_TARGET_DEVICE_NAME)
-                    .cast::<DISPLAYCONFIG_DEVICE_INFO_HEADER>(),
-            )
-        };
-        if rc != 0 {
-            continue;
-        }
-        let mut s = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                adapterId: p.sourceInfo.adapterId,
-                id: p.sourceInfo.id,
-            },
-            ..Default::default()
-        };
-        // SAFETY: as above.
-        let rs = unsafe {
-            DisplayConfigGetDeviceInfo(
-                (&mut s as *mut DISPLAYCONFIG_SOURCE_DEVICE_NAME)
-                    .cast::<DISPLAYCONFIG_DEVICE_INFO_HEADER>(),
-            )
-        };
-        out.push(CcdTarget {
-            friendly_name: from_wide(&t.monitorFriendlyDeviceName),
-            device_path: from_wide(&t.monitorDevicePath),
-            gdi_name: (rs == 0).then(|| from_wide(&s.viewGdiDeviceName)),
-            active: p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0,
-            target_available: p.targetInfo.targetAvailable.as_bool(),
-        });
+        },
+        ..Default::default()
+    };
+    // SAFETY: the header is the first field of the (larger) request structure.
+    let rc = unsafe { DisplayConfigGetDeviceInfo((&raw mut request).cast()) };
+    (rc == 0).then(|| from_wide(&request.adapterDevicePath))
+}
+
+#[cfg(feature = "ffmpeg")]
+fn matches_adapter_instance(interface_path: &str, instance_id: &str) -> bool {
+    // Windows reports the instance components separated by '#' followed by the interface GUID.
+    let encoded_id = instance_id.replace('\\', "#");
+    interface_path
+        .strip_prefix(r"\\?\")
+        .and_then(|path| path.rsplit_once('#'))
+        .is_some_and(|(device, _)| device.eq_ignore_ascii_case(&encoded_id))
+}
+
+#[cfg(feature = "ffmpeg")]
+fn independent_adapter_source(
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    adapter: u64,
+) -> Result<&DISPLAYCONFIG_PATH_INFO, &'static str> {
+    let mut targets = paths
+        .iter()
+        .filter(|path| luid_u64(path.targetInfo.adapterId) == adapter);
+    let path = targets.next().ok_or("adapter has no active output")?;
+    if targets.next().is_some() {
+        return Err("adapter has multiple active outputs");
     }
-    Ok(out)
+    let source_adapter = luid_u64(path.sourceInfo.adapterId);
+    let shared_source = paths
+        .iter()
+        .filter(|other| {
+            luid_u64(other.sourceInfo.adapterId) == source_adapter
+                && other.sourceInfo.id == path.sourceInfo.id
+        })
+        .nth(1)
+        .is_some();
+    if source_adapter != adapter || shared_source {
+        return Err("adapter does not have an independent desktop source");
+    }
+    Ok(path)
+}
+
+/// Resolves the current GDI name of the one independent output on a PnP display adapter.
+#[cfg(feature = "ffmpeg")]
+pub fn resolve_adapter_output(instance_id: &str) -> Result<String, String> {
+    let paths = query_paths(QDC_ONLY_ACTIVE_PATHS)?;
+    let adapter = paths
+        .iter()
+        .find(|path| {
+            adapter_interface_path(path)
+                .is_some_and(|name| matches_adapter_instance(&name, instance_id))
+        })
+        .ok_or_else(|| format!("no active display on PnP adapter {instance_id:?}"))?;
+    let path = independent_adapter_source(&paths, luid_u64(adapter.targetInfo.adapterId))
+        .map_err(|err| format!("PnP adapter {instance_id:?}: {err}"))?;
+    source_name(path)
+        .ok_or_else(|| format!("cannot read desktop output for PnP adapter {instance_id:?}"))
 }
 
 /// Raw `SDRWhiteLevel` (1000 = 80 cd/m2) of every active display, keyed by its GDI device name
@@ -699,4 +762,52 @@ pub fn diag_json() -> Value {
         "ccd_targets": targets,
         "vdd_candidates": find_vdd_monitors().into_iter().map(|m| json!({"gdi_name": m.gdi_name, "how": m.how, "attached": m.attached, "cloned": m.cloned})).collect::<Vec<_>>(),
     })
+}
+
+#[cfg(all(test, feature = "ffmpeg"))]
+mod stable_output_tests {
+    use super::*;
+
+    #[test]
+    fn matches_the_entire_pnp_adapter_instance() {
+        let interface = r"\\?\ROOT#DISPLAY#0002#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}";
+        assert!(matches_adapter_instance(interface, r"root\Display\0002"));
+        assert!(!matches_adapter_instance(interface, r"ROOT\DISPLAY\0003"));
+        assert!(!matches_adapter_instance(interface, r"ROOT\DISPLAY\00020"));
+        assert!(!matches_adapter_instance(interface, r"ROOT\DISPLAY"));
+        assert!(!matches_adapter_instance("", r"ROOT\DISPLAY\0002"));
+    }
+
+    fn path(source: (u32, u32), target: u32) -> DISPLAYCONFIG_PATH_INFO {
+        let mut info = DISPLAYCONFIG_PATH_INFO::default();
+        info.sourceInfo.adapterId.LowPart = source.0;
+        info.sourceInfo.id = source.1;
+        info.targetInfo.adapterId.LowPart = target;
+        info
+    }
+
+    #[test]
+    fn resolves_the_same_adapter_after_source_ids_change() {
+        let before = [path((2, 14), 2), path((3, 17), 3)];
+        let after = [path((3, 14), 3), path((2, 44), 2)];
+        assert_eq!(
+            independent_adapter_source(&before, 2)
+                .unwrap()
+                .sourceInfo
+                .id,
+            14
+        );
+        assert_eq!(
+            independent_adapter_source(&after, 2).unwrap().sourceInfo.id,
+            44
+        );
+    }
+
+    #[test]
+    fn refuses_missing_shared_and_ambiguous_sources() {
+        assert!(independent_adapter_source(&[path((3, 14), 3)], 2).is_err());
+        assert!(independent_adapter_source(&[path((3, 14), 2)], 2).is_err());
+        assert!(independent_adapter_source(&[path((2, 14), 2), path((2, 14), 3)], 2).is_err());
+        assert!(independent_adapter_source(&[path((2, 14), 2), path((2, 44), 2)], 2).is_err());
+    }
 }

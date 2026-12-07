@@ -91,6 +91,17 @@ the MUX mode) and, if possible, in a third pass that forces the GPU.
    existing monitor: `--output \\.\DISPLAY3`. With `$env:RUST_LOG="debug"` the log is more
    detailed. The tray app writes its logs to `%LOCALAPPDATA%\ezdisplay\logs`.
 
+   For a dedicated Windows virtual display, use its adapter's Device Manager **Device instance
+   path** with the PnP selector. The tray config accepts an entry such as:
+
+   ```toml
+   output_name = 'pnp:ROOT\DISPLAY\0002'
+   ```
+
+   The equivalent CLI option is `--output 'pnp:ROOT\DISPLAY\0002'`. Replace the example instance
+   with the actual adapter's instance. The adapter must have one active, extended output.
+   ezdisplay resolves that output on each connection, even if its GDI name changes.
+
 ## Installer checks
 
 - **Reinstall** over the existing install: it must not download FFmpeg again.
