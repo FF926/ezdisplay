@@ -102,6 +102,11 @@ the MUX mode) and, if possible, in a third pass that forces the GPU.
    with the actual adapter's instance. The adapter must have one active, extended output.
    ezdisplay resolves that output on each connection, even if its GDI name changes.
 
+   Use `pnp-auto:ROOT\DISPLAY\0002` in the same setting to let each session attach and detach
+   its dedicated Windows virtual display. The adapter must have a single virtual target and its
+   own desktop source. Choose an adapter reserved for ezdisplay. The disconnect grace setting
+   also applies to this mode.
+
 ## Installer checks
 
 - **Reinstall** over the existing install: it must not download FFmpeg again.

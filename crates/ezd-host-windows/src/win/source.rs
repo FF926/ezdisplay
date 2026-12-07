@@ -213,9 +213,8 @@ mod imp {
         range: DynamicRange,
         color: StreamColor,
         hdr_seen: Mutex<Option<(Instant, Option<SourceHdr>)>>,
-        /// GDI name of the VDD monitor `start` put on the desktop; `stop` takes it off again so
-        /// windows do not stay on a display nobody sees.
-        vdd_gdi: Option<String>,
+        /// Virtual display managed by this session, to detach when the session ends.
+        detach_target: Option<vdd::DetachTarget>,
     }
 
     fn configured_output<'a>(
@@ -223,7 +222,10 @@ mod imp {
         selector: &str,
     ) -> Result<(&'a AdapterEntry, &'a dxgi::OutputEntry), String> {
         let resolved;
-        let name = if let Some(instance_id) = selector.strip_prefix("pnp:") {
+        let name = if let Some(instance_id) = selector
+            .strip_prefix("pnp:")
+            .or_else(|| selector.strip_prefix("pnp-auto:"))
+        {
             resolved = display::resolve_adapter_output(instance_id)?;
             resolved.as_str()
         } else {
@@ -302,7 +304,7 @@ mod imp {
                 range: DynamicRange::Sdr,
                 color: StreamColor::sdr_bt709(),
                 hdr_seen: Mutex::new(None),
-                vdd_gdi: None,
+                detach_target: None,
             })
         }
 
@@ -376,8 +378,25 @@ mod imp {
                 ));
             }
             let (w, h) = (cfg.width, cfg.height);
+            let mode = Mode {
+                width: w,
+                height: h,
+                refresh_mhz: cfg.refresh_mhz,
+            };
             let chosen: AdapterInfo = self.decision.adapter.clone();
-            let (adapter, output) = if let Some(name) = self.opts.output_name.as_deref() {
+            let managed_instance = self
+                .opts
+                .output_name
+                .as_deref()
+                .and_then(|name| name.strip_prefix("pnp-auto:"));
+            let (adapter, output) = if let Some(instance) = managed_instance {
+                vdd::cancel_detach();
+                let output = display::managed_adapter_output(instance)?;
+                self.detach_target = Some(vdd::DetachTarget::Adapter(instance.to_owned()));
+                let (adapter, output) = vdd::prepare_managed(instance, output, mode)?;
+                tracing::info!(instance, output = %output.device_name, "managed display adapter attached");
+                (adapter, output)
+            } else if let Some(name) = self.opts.output_name.as_deref() {
                 // Capture an existing output; no virtual display is created or modified.
                 let fresh = dxgi::enumerate()?;
                 let (a, o) = configured_output(&fresh, name)?;
@@ -403,14 +422,9 @@ mod imp {
                 }
                 (a.clone(), o.clone())
             } else {
-                let mode = Mode {
-                    width: w,
-                    height: h,
-                    refresh_mhz: cfg.refresh_mhz,
-                };
                 vdd::cancel_detach();
                 let p = vdd::prepare(&chosen, mode)?;
-                self.vdd_gdi = Some(p.output.device_name.clone());
+                self.detach_target = Some(vdd::DetachTarget::Gdi(p.output.device_name.clone()));
                 for n in &p.notes {
                     tracing::info!("vdd: {n}");
                 }
@@ -692,8 +706,8 @@ mod imp {
             // The client went away (it stopped, its screen turned off or it lost the link): take
             // the virtual monitor off the desktop, which moves its windows to the other monitors,
             // unless the next session starts within the grace period.
-            if let Some(gdi) = self.vdd_gdi.take() {
-                vdd::detach_later(gdi, self.opts.detach_grace);
+            if let Some(target) = self.detach_target.take() {
+                vdd::detach_later(target, self.opts.detach_grace);
             }
         }
     }

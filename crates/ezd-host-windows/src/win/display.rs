@@ -1,5 +1,7 @@
 //! Display devices (GDI / CCD): finding the VDD monitor and setting its mode.
 
+#[cfg(any(feature = "ffmpeg", test))]
+use super::util::reg_string;
 use super::util::{from_wide, luid_u64, wide};
 use crate::display_topology::{PathKey, plan_extend, source_is_cloned};
 use crate::ident::looks_like_vdd;
@@ -7,7 +9,7 @@ use crate::vdd_xml::{Mode, format_refresh};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-#[cfg(feature = "ffmpeg")]
+#[cfg(any(feature = "ffmpeg", test))]
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
 };
@@ -168,7 +170,7 @@ fn source_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
     (rc == 0).then(|| from_wide(&request.viewGdiDeviceName))
 }
 
-#[cfg(feature = "ffmpeg")]
+#[cfg(any(feature = "ffmpeg", test))]
 fn adapter_interface_path(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
     let mut request = DISPLAYCONFIG_ADAPTER_NAME {
         header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
@@ -184,7 +186,7 @@ fn adapter_interface_path(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
     (rc == 0).then(|| from_wide(&request.adapterDevicePath))
 }
 
-#[cfg(feature = "ffmpeg")]
+#[cfg(any(feature = "ffmpeg", test))]
 fn matches_adapter_instance(interface_path: &str, instance_id: &str) -> bool {
     // Windows reports the instance components separated by '#' followed by the interface GUID.
     let encoded_id = instance_id.replace('\\', "#");
@@ -194,7 +196,7 @@ fn matches_adapter_instance(interface_path: &str, instance_id: &str) -> bool {
         .is_some_and(|(device, _)| device.eq_ignore_ascii_case(&encoded_id))
 }
 
-#[cfg(feature = "ffmpeg")]
+#[cfg(any(feature = "ffmpeg", test))]
 fn independent_adapter_source(
     paths: &[DISPLAYCONFIG_PATH_INFO],
     adapter: u64,
@@ -222,7 +224,7 @@ fn independent_adapter_source(
 }
 
 /// Resolves the current GDI name of the one independent output on a PnP display adapter.
-#[cfg(feature = "ffmpeg")]
+#[cfg(any(feature = "ffmpeg", test))]
 pub fn resolve_adapter_output(instance_id: &str) -> Result<String, String> {
     let paths = query_paths(QDC_ONLY_ACTIVE_PATHS)?;
     let adapter = paths
@@ -236,6 +238,120 @@ pub fn resolve_adapter_output(instance_id: &str) -> Result<String, String> {
         .map_err(|err| format!("PnP adapter {instance_id:?}: {err}"))?;
     source_name(path)
         .ok_or_else(|| format!("cannot read desktop output for PnP adapter {instance_id:?}"))
+}
+
+/// The only virtual target on the requested adapter, with a source reserved for it.
+#[cfg(any(feature = "ffmpeg", test))]
+pub(super) struct ManagedAdapterOutput {
+    pub gdi_name: String,
+    pub attached: bool,
+}
+
+#[cfg(any(feature = "ffmpeg", test))]
+fn managed_adapter_path(
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    adapter: u64,
+) -> Result<&DISPLAYCONFIG_PATH_INFO, &'static str> {
+    let active = |p: &DISPLAYCONFIG_PATH_INFO| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0;
+    let on_adapter = |p: &DISPLAYCONFIG_PATH_INFO| luid_u64(p.targetInfo.adapterId) == adapter;
+    let candidates: Vec<_> = paths
+        .iter()
+        .filter(|p| on_adapter(p) && (active(p) || p.targetInfo.targetAvailable.as_bool()))
+        .collect();
+    let first = candidates
+        .first()
+        .ok_or("adapter has no available target")?;
+    if candidates
+        .iter()
+        .any(|p| p.targetInfo.id != first.targetInfo.id)
+    {
+        return Err("adapter has multiple available targets");
+    }
+    let source = |p: &DISPLAYCONFIG_PATH_INFO| (luid_u64(p.sourceInfo.adapterId), p.sourceInfo.id);
+    let mut selected = candidates.iter().copied().filter(|p| active(p));
+    if let Some(path) = selected.next() {
+        if selected.next().is_none()
+            && source(path).0 == adapter
+            && paths
+                .iter()
+                .filter(|q| active(q) && source(q) == source(path))
+                .count()
+                == 1
+        {
+            return Ok(path);
+        }
+        return Err("adapter does not have an independent desktop source");
+    }
+    candidates
+        .into_iter()
+        .find(|p| {
+            source(p).0 == adapter && !paths.iter().any(|q| active(q) && source(q) == source(p))
+        })
+        .ok_or("adapter does not have a free desktop source")
+}
+
+#[cfg(any(feature = "ffmpeg", test))]
+pub(super) fn managed_adapter_output(instance_id: &str) -> Result<ManagedAdapterOutput, String> {
+    let instance = instance_id.to_ascii_uppercase();
+    if !instance
+        .strip_prefix(r"ROOT\DISPLAY\")
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(format!(
+            "managed output requires a root virtual display adapter: {instance_id:?}"
+        ));
+    }
+    let subkey = format!(r"SYSTEM\CurrentControlSet\Enum\{instance}\Device Parameters");
+    if let Some(owner) = reg_string(&subkey, "ManagedBy").filter(|s| !s.trim().is_empty()) {
+        return Err(format!(
+            "PnP adapter {instance_id:?} is managed by {owner:?}"
+        ));
+    }
+    let paths = query_paths(QDC_ALL_PATHS)?;
+    let adapter = paths
+        .iter()
+        .find(|path| {
+            adapter_interface_path(path)
+                .is_some_and(|name| matches_adapter_instance(&name, instance_id))
+        })
+        .ok_or_else(|| format!("no display paths for PnP adapter {instance_id:?}"))?;
+    let path = managed_adapter_path(&paths, luid_u64(adapter.targetInfo.adapterId))
+        .map_err(|err| format!("PnP adapter {instance_id:?}: {err}"))?;
+    if !target_names(path)
+        .is_some_and(|(name, device)| looks_like_vdd(&name) || looks_like_vdd(&device))
+    {
+        return Err(format!(
+            "PnP adapter {instance_id:?} has no recognized virtual target"
+        ));
+    }
+    let gdi_name = source_name(path)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| format!("cannot read desktop output for PnP adapter {instance_id:?}"))?;
+    Ok(ManagedAdapterOutput {
+        gdi_name,
+        attached: path.flags & DISPLAYCONFIG_PATH_ACTIVE != 0,
+    })
+}
+
+#[cfg(any(feature = "ffmpeg", test))]
+pub(super) fn detach_managed_adapter(instance_id: &str) -> Result<Option<String>, String> {
+    let output = managed_adapter_output(instance_id)?;
+    if !output.attached {
+        return Ok(None);
+    }
+    if query_paths(QDC_ONLY_ACTIVE_PATHS)?.len() < 2 {
+        return Err("cannot detach the only active display".into());
+    }
+    detach_with_position_key(&output.gdi_name, instance_id)?;
+    match managed_adapter_output(instance_id) {
+        Ok(output) if !output.attached => Ok(Some(format!(
+            "PnP adapter {instance_id:?} detached from the desktop"
+        ))),
+        Ok(_) => Err(format!("PnP adapter {instance_id:?} is still attached")),
+        Err(err) => Err(format!(
+            "cannot verify detachment of {instance_id:?}: {err}"
+        )),
+    }
 }
 
 /// Raw `SDRWhiteLevel` (1000 = 80 cd/m2) of every active display, keyed by its GDI device name
@@ -673,11 +789,15 @@ pub fn set_mode(
 /// would: Windows moves its windows to the remaining monitors. `set_mode` with `attach_at`
 /// attaches it again; [`detached_position`] tells where it was.
 pub fn detach(gdi_name: &str) -> Result<String, String> {
+    detach_with_position_key(gdi_name, gdi_name)
+}
+
+fn detach_with_position_key(gdi_name: &str, position_key: &str) -> Result<String, String> {
     if let Some((_, _, _, x, y)) = current_mode(gdi_name) {
         detached_positions()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(gdi_name.to_ascii_uppercase(), (x, y));
+            .insert(position_key.to_ascii_uppercase(), (x, y));
     }
     let dm = DEVMODEW {
         dmSize: size_of::<DEVMODEW>() as u16,
@@ -717,12 +837,12 @@ fn detached_positions() -> &'static Mutex<HashMap<String, (i32, i32)>> {
     POSITIONS.get_or_init(Default::default)
 }
 
-/// Where `gdi_name` was on the desktop when this process last detached it.
-pub fn detached_position(gdi_name: &str) -> Option<(i32, i32)> {
+/// Where the selected display was before this process detached it.
+pub fn detached_position(position_key: &str) -> Option<(i32, i32)> {
     detached_positions()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&gdi_name.to_ascii_uppercase())
+        .get(&position_key.to_ascii_uppercase())
         .copied()
 }
 
@@ -764,7 +884,7 @@ pub fn diag_json() -> Value {
     })
 }
 
-#[cfg(all(test, feature = "ffmpeg"))]
+#[cfg(test)]
 mod stable_output_tests {
     use super::*;
 
@@ -809,5 +929,95 @@ mod stable_output_tests {
         assert!(independent_adapter_source(&[path((3, 14), 2)], 2).is_err());
         assert!(independent_adapter_source(&[path((2, 14), 2), path((2, 14), 3)], 2).is_err());
         assert!(independent_adapter_source(&[path((2, 14), 2), path((2, 44), 2)], 2).is_err());
+    }
+
+    fn available_path(
+        source: (u32, u32),
+        target: u32,
+        connector: u32,
+        active: bool,
+    ) -> DISPLAYCONFIG_PATH_INFO {
+        let mut path = path(source, target);
+        path.targetInfo.id = connector;
+        path.targetInfo.targetAvailable = true.into();
+        path.flags = u32::from(active);
+        path
+    }
+
+    #[test]
+    fn managed_output_uses_only_the_dedicated_adapters_free_source() {
+        let paths = [
+            available_path((2, 11), 3, 0, true),
+            available_path((2, 11), 2, 0, false),
+            available_path((2, 12), 2, 0, false),
+            available_path((2, 13), 2, 0, false),
+        ];
+        assert_eq!(managed_adapter_path(&paths, 2).unwrap().sourceInfo.id, 12);
+        assert!(managed_adapter_path(&paths, 3).is_err());
+        assert!(managed_adapter_path(&paths[..2], 2).is_err());
+    }
+
+    #[test]
+    fn managed_output_rejects_clones_and_multiple_targets() {
+        let dedicated = available_path((2, 12), 2, 0, true);
+        let clone = available_path((2, 12), 3, 0, true);
+        let second_connector = available_path((2, 13), 2, 1, false);
+        assert!(managed_adapter_path(&[dedicated], 2).is_ok());
+        assert!(managed_adapter_path(&[dedicated, clone], 2).is_err());
+        assert!(managed_adapter_path(&[dedicated, second_connector], 2).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a dedicated, active VDD adapter on the Windows desktop"]
+    fn dedicated_display_detaches_and_reattaches() {
+        use super::super::vdd::prepare_managed;
+        super::super::util::ensure_dpi_aware();
+        let instance =
+            std::env::var("EZD_TEST_VDD_INSTANCE").expect("set the dedicated adapter instance");
+        let before = managed_adapter_output(&instance).unwrap();
+        assert!(before.attached);
+        let (width, height, hz, x, y) = current_mode(&before.gdi_name).unwrap();
+        let mode = Mode {
+            width,
+            height,
+            refresh_mhz: hz * 1000,
+        };
+        let others = || -> Vec<_> {
+            let managed = resolve_adapter_output(&instance).ok();
+            let mut modes: Vec<_> = display_devices()
+                .iter()
+                .filter(|d| d.state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP != 0)
+                .filter(|d| managed.as_ref() != Some(&d.name))
+                .map(|d| (d.name.clone(), current_mode(&d.name)))
+                .collect();
+            modes.sort();
+            modes
+        };
+        let other_modes = others();
+        let detached = detach_managed_adapter(&instance);
+        let idle = managed_adapter_output(&instance);
+        let while_detached = others();
+        println!("Detached {}: {detached:?}", before.gdi_name);
+        if let Ok(output) = &idle {
+            println!(
+                "Available source {} (attached: {})",
+                output.gdi_name, output.attached
+            );
+        }
+        let attached =
+            managed_adapter_output(&instance).and_then(|out| prepare_managed(&instance, out, mode));
+        if attached.is_err() {
+            let _ = set_mode(&before.gdi_name, mode, Some((x, y)));
+        }
+        assert!(detached.unwrap().is_some());
+        assert!(!idle.unwrap().attached);
+        let (_, output) = attached.unwrap();
+        assert!(output.attached);
+        assert_eq!(
+            current_mode(&output.device_name),
+            Some((width, height, hz, x, y))
+        );
+        assert_eq!(other_modes, while_detached);
+        assert_eq!(other_modes, others());
     }
 }

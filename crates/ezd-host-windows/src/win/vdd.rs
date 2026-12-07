@@ -512,31 +512,43 @@ fn wait_for_vdd(
 /// The VDD monitor waiting to be detached, with a number that every [`detach_later`] and
 /// [`cancel_detach`] bumps: a pending detach runs only while it is still the latest. The lock is
 /// held while detaching, so `prepare` never overlaps one.
-static PENDING_DETACH: Mutex<(u64, Option<String>)> = Mutex::new((0, None));
+static PENDING_DETACH: Mutex<(u64, Option<DetachTarget>)> = Mutex::new((0, None));
 
-fn pending() -> std::sync::MutexGuard<'static, (u64, Option<String>)> {
+pub(super) enum DetachTarget {
+    Gdi(String),
+    #[cfg(feature = "ffmpeg")]
+    Adapter(String),
+}
+
+fn pending() -> std::sync::MutexGuard<'static, (u64, Option<DetachTarget>)> {
     PENDING_DETACH.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn detach_logged(gdi_name: &str) {
-    match display::detach(gdi_name) {
-        Ok(m) => tracing::info!("{m}"),
+fn detach_logged(target: DetachTarget) {
+    let result = match target {
+        DetachTarget::Gdi(name) => display::detach(&name).map(Some),
+        #[cfg(feature = "ffmpeg")]
+        DetachTarget::Adapter(instance) => display::detach_managed_adapter(&instance),
+    };
+    match result {
+        Ok(Some(m)) => tracing::info!("{m}"),
+        Ok(None) => {}
         Err(e) => tracing::warn!("could not detach the virtual monitor: {e}"),
     }
 }
 
-/// Takes the VDD monitor `gdi_name` off the desktop after `grace`, unless [`cancel_detach`] (the
+/// Takes the selected VDD monitor off the desktop after `grace`, unless [`cancel_detach`] (the
 /// next session) comes first.
-pub fn detach_later(gdi_name: String, grace: Duration) {
+pub(super) fn detach_later(target: DetachTarget, grace: Duration) {
     if grace.is_zero() {
         cancel_detach();
-        detach_logged(&gdi_name);
+        detach_logged(target);
         return;
     }
     let id = {
         let mut p = pending();
         p.0 += 1;
-        p.1 = Some(gdi_name);
+        p.1 = Some(target);
         p.0
     };
     let run = move || {
@@ -546,8 +558,8 @@ pub fn detach_later(gdi_name: String, grace: Duration) {
             tracing::debug!("a new session started; keeping the virtual monitor");
             return;
         }
-        if let Some(gdi) = p.1.take() {
-            detach_logged(&gdi);
+        if let Some(target) = p.1.take() {
+            detach_logged(target);
         }
     };
     if let Err(e) = std::thread::Builder::new()
@@ -570,9 +582,40 @@ pub fn cancel_detach() {
 pub fn detach_now() {
     let mut p = pending();
     p.0 += 1;
-    if let Some(gdi) = p.1.take() {
-        detach_logged(&gdi);
+    if let Some(target) = p.1.take() {
+        detach_logged(target);
     }
+}
+
+#[cfg(any(feature = "ffmpeg", test))]
+pub(super) fn prepare_managed(
+    instance_id: &str,
+    output: display::ManagedAdapterOutput,
+    mode: Mode,
+) -> Result<(AdapterEntry, OutputEntry), String> {
+    let current = display::current_mode(&output.gdi_name);
+    if !output.attached
+        || !current.is_some_and(|(w, h, _, _, _)| (w, h) == (mode.width, mode.height))
+    {
+        let position = if output.attached {
+            None
+        } else if let Some(position) = display::detached_position(instance_id) {
+            Some(position)
+        } else {
+            Some((dxgi::desktop_right_edge(&dxgi::enumerate()?), 0))
+        };
+        let result = display::set_mode(&output.gdi_name, mode, position)?;
+        tracing::info!(instance_id, "{result}");
+    }
+    poll(Duration::from_secs(5), Duration::from_millis(150), || {
+        let name = display::resolve_adapter_output(instance_id).ok()?;
+        let adapters = dxgi::enumerate().ok()?;
+        let (adapter, output) = dxgi::find_output(&adapters, &name)?;
+        (output.attached
+            && (output.width(), output.height()) == (mode.width as i32, mode.height as i32))
+            .then(|| (adapter.clone(), output.clone()))
+    })
+    .ok_or_else(|| format!("PnP adapter {instance_id:?} did not reach {mode}"))
 }
 
 /// Makes the VDD output exist on the adapter `chosen`, with `mode` active.
